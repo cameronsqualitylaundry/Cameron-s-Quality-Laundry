@@ -1,0 +1,645 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="CQL">
+<meta name="theme-color" content="#0A1628">
+<title>Cameron's Quality Laundry</title>
+<link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600;700;800&family=DM+Sans:wght@300;400;500;600&display=swap" rel="stylesheet">
+<style>*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}body{font-family:'DM Sans',sans-serif;background:#F4FBFC;color:#0E2D38;min-height:100vh;-webkit-tap-highlight-color:transparent}#root{min-height:100vh}</style>
+</head>
+<body>
+<div id="root"></div>
+<script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore-compat.js"></script>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script type="text/babel">
+const {useState,useEffect,useCallback,useMemo,useRef}=React;
+
+// ── CONSTANTS ──
+const STAFF_PIN="2860";
+const SERVICES=[
+  {id:"basic",  label:"Basic Wash",             icon:"🫧",unit:"per lb",      price:2.00, type:"weight",color:"#06B6D4"},
+  {id:"premium",label:"Premium Wash",           icon:"✨",unit:"per lb",      price:3.00, type:"weight",color:"#8B5CF6"},
+  {id:"starch", label:"Liquid Starch / Ironing",icon:"♨️",unit:"per article", price:2.00, type:"count", color:"#F59E0B"},
+  {id:"king",   label:"Blanket — King / Queen", icon:"🛏️",unit:"each",        price:30.00,type:"count", color:"#3B82F6"},
+  {id:"twin",   label:"Blanket — Twin / Full",  icon:"🛌",unit:"each",        price:20.00,type:"count", color:"#10B981"},
+  {id:"stain",  label:"Stain Fighting",         icon:"🔬",unit:"quoted",      price:null, type:"custom",color:"#EF4444"},
+  {id:"sewing", label:"Sewing / Alterations",   icon:"🪡",unit:"quoted",      price:null, type:"custom",color:"#EC4899"},
+];
+const STAGES=[
+  {id:"received",label:"Received",        icon:"📥",color:"#3B82F6"},
+  {id:"washing", label:"Washing",         icon:"🫧",color:"#06B6D4"},
+  {id:"drying",  label:"Drying",          icon:"💨",color:"#F59E0B"},
+  {id:"folding", label:"Folding",         icon:"👕",color:"#8B5CF6"},
+  {id:"ironing", label:"Ironing",         icon:"♨️",color:"#EF4444"},
+  {id:"ready",   label:"Ready for Pickup",icon:"✅",color:"#10B981"},
+];
+const G={navy:"#0A1628",navymd:"#0F2040",navylt:"#1A3A6E",teal:"#00B4CC",tealdk:"#0099AF",teallt:"#33C9DF",gold:"#C9A84C",goldlt:"#E8C76A",white:"#FFFFFF",cream:"#F4FBFC",g50:"#F0F9FB",g100:"#E0F2F7",g200:"#BAE6EF",g400:"#7ABCC9",g600:"#4A8FA0",g800:"#0E2D38",green:"#10B981",red:"#EF4444",purple:"#8B5CF6"};
+const MONTHS=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+
+// ── FIREBASE ──
+let db=null;
+let fbUnsub=null;
+
+function loadFbConfig(){try{const r=localStorage.getItem("cql_fb_cfg");return r?JSON.parse(r):null}catch{return null}}
+function saveFbConfig(c){try{localStorage.setItem("cql_fb_cfg",JSON.stringify(c))}catch{}}
+function clearFbConfig(){try{localStorage.removeItem("cql_fb_cfg")}catch{}}
+
+function initFirebase(cfg){
+  try{
+    if(firebase.apps.length>0)firebase.apps.forEach(a=>a.delete());
+    firebase.initializeApp(cfg);
+    db=firebase.firestore();
+    db.enablePersistence({synchronizeTabs:true}).catch(()=>{});
+    return true;
+  }catch(e){console.error("Firebase init failed:",e);return false;}
+}
+
+async function fbCreateOrder(order){
+  await db.collection("cql_orders").doc(order.id).set({...order,updatedAt:Date.now()});
+}
+async function fbUpdateOrder(id,updates){
+  await db.collection("cql_orders").doc(id).update({...updates,updatedAt:Date.now()});
+}
+async function fbDeleteOrder(id){
+  await db.collection("cql_orders").doc(id).delete();
+}
+function fbSubscribe(onData,onStatus){
+  if(fbUnsub){fbUnsub();fbUnsub=null;}
+  fbUnsub=db.collection("cql_orders")
+    .onSnapshot({includeMetadataChanges:true},snap=>{
+      const orders={};
+      snap.forEach(doc=>orders[doc.id]=doc.data());
+      onData(orders);
+      onStatus(snap.metadata.fromCache?"offline":"live");
+    },err=>{console.error(err);onStatus("error");});
+  return()=>{if(fbUnsub){fbUnsub();fbUnsub=null;}};
+}
+
+// ── HELPERS ──
+function loadSettings(){try{const r=localStorage.getItem("cql_settings2");return r?JSON.parse(r):{taxRate:9.0}}catch{return{taxRate:9.0}}}
+function saveSettings(s){try{localStorage.setItem("cql_settings2",JSON.stringify(s))}catch{}}
+function genId(){return"CQL-"+Date.now().toString(36).toUpperCase().slice(-6)}
+function qrUrl(id){const base=window.location.href.split("#")[0];return"https://api.qrserver.com/v1/create-qr-code/?size=240x240&margin=10&data="+encodeURIComponent(base+"#track/"+id)}
+function calcSvcTotal(s){if(!s.enabled)return 0;if(s.type==="weight")return(parseFloat(s.weight)||0)*s.price;if(s.type==="count")return(parseInt(s.qty)||0)*s.price;if(s.type==="custom")return parseFloat(s.customPrice)||0;return 0}
+function buildSummary(svcs){return svcs.filter(s=>s.enabled).map(s=>{const def=SERVICES.find(d=>d.id===s.id);const amt=calcSvcTotal(s);let detail="";if(s.type==="weight")detail=s.weight+" lbs";else if(s.type==="count")detail=s.qty+" x $"+def.price;else detail=s.desc||"TBD";return{label:def.label,icon:def.icon,detail,amt}})}
+function fmtDate(ts){return new Date(ts).toLocaleDateString("en-US",{month:"short",day:"numeric",year:"numeric"})}
+function fmtMoney(n){return"$"+(n||0).toFixed(2)}
+function startOf(unit){const d=new Date();if(unit==="day"){d.setHours(0,0,0,0)}else if(unit==="week"){d.setDate(d.getDate()-d.getDay());d.setHours(0,0,0,0)}else if(unit==="month"){d.setDate(1);d.setHours(0,0,0,0)}else if(unit==="quarter"){const q=Math.floor(d.getMonth()/3);d.setMonth(q*3,1);d.setHours(0,0,0,0)}else if(unit==="year"){d.setMonth(0,1);d.setHours(0,0,0,0)}return d.getTime()}
+
+// ── CSS ──
+const css=`
+@import url('https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600;700;800&family=DM+Sans:wght@300;400;500;600&display=swap');
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'DM Sans',sans-serif;background:#F4FBFC;color:#0E2D38;min-height:100vh;-webkit-tap-highlight-color:transparent}
+.app{min-height:100vh;display:flex;flex-direction:column}
+.header{background:#0A1628;padding:0 18px;display:flex;align-items:center;justify-content:space-between;height:64px;box-shadow:0 2px 16px rgba(0,180,204,.15);flex-shrink:0}
+.logo{display:flex;align-items:center;gap:11px}
+.logo-mark{width:36px;height:36px;border-radius:9px;background:linear-gradient(135deg,#00B4CC,#33C9DF);display:flex;align-items:center;justify-content:center;font-size:18px;flex-shrink:0}
+.logo-name{font-family:'Playfair Display',serif;font-size:15px;font-weight:700;color:#fff;line-height:1.1}
+.logo-tag{font-size:8px;letter-spacing:1.8px;text-transform:uppercase;color:#00B4CC;margin-top:2px}
+.hdr-right{display:flex;align-items:center;gap:8px}
+.conn-dot{display:flex;align-items:center;gap:5px}
+.dot{width:8px;height:8px;border-radius:50%;flex-shrink:0}
+.dot.live{background:#10B981;box-shadow:0 0 6px #10B98188;animation:dotpulse 2s infinite}
+.dot.offline{background:#EF4444}
+.dot.connecting{background:#F59E0B;animation:dotpulse 1s infinite}
+@keyframes dotpulse{0%,100%{opacity:1}50%{opacity:.5}}
+.conn-lbl{font-size:10px;color:#ffffff66;font-weight:600}
+.btn-logout{background:transparent;border:1px solid #ffffff25;color:#ffffff66;padding:5px 11px;border-radius:6px;font-size:11px;cursor:pointer;font-family:'DM Sans',sans-serif}
+.tabs{background:#0F2040;display:flex;padding:0 18px;border-top:1px solid #ffffff0a;overflow-x:auto;flex-shrink:0}
+.tab{padding:10px 13px;font-size:12px;font-weight:600;color:#7ABCC9;cursor:pointer;border-bottom:2px solid transparent;transition:all .2s;white-space:nowrap}
+.tab.active{color:#33C9DF;border-bottom-color:#00B4CC}
+.content{flex:1;padding:15px;max-width:1100px;margin:0 auto;width:100%;overflow-y:auto}
+.two-col{display:grid;grid-template-columns:1.1fr 1fr;gap:16px}
+@media(max-width:760px){.two-col{grid-template-columns:1fr}}
+.card{background:#fff;border-radius:13px;box-shadow:0 1px 4px rgba(0,0,0,.06),0 5px 18px rgba(0,180,204,.06);overflow:hidden;margin-bottom:14px}
+.card:last-child{margin-bottom:0}
+.card-header{padding:13px 17px;border-bottom:1px solid #E0F2F7;display:flex;align-items:center;justify-content:space-between}
+.card-title{font-family:'Playfair Display',serif;font-size:15px;font-weight:700;color:#0A1628}
+.card-body{padding:16px}
+.fg{display:flex;flex-direction:column;gap:5px;margin-bottom:11px}
+label{font-size:11px;font-weight:700;letter-spacing:.7px;text-transform:uppercase;color:#4A8FA0}
+input,textarea,select{border:1.5px solid #E0F2F7;border-radius:8px;padding:9px 12px;font-size:14px;font-family:'DM Sans',sans-serif;color:#0E2D38;background:#F0F9FB;transition:border-color .2s;width:100%}
+input:focus,textarea:focus,select:focus{outline:none;border-color:#00B4CC;background:#fff}
+textarea{resize:vertical;min-height:56px}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:11px}
+@media(max-width:500px){.row2{grid-template-columns:1fr}}
+.svc-grid{display:flex;flex-direction:column;gap:7px}
+.svc-card{border:2px solid #E0F2F7;border-radius:11px;overflow:hidden;transition:border-color .2s}
+.svc-card.active{border-color:var(--sc);box-shadow:0 0 0 3px color-mix(in srgb,var(--sc) 10%,transparent)}
+.svc-toggle{display:flex;align-items:center;gap:10px;padding:11px 13px;cursor:pointer;user-select:none;background:#fff}
+.svc-icon{font-size:18px;width:24px;text-align:center;flex-shrink:0}
+.svc-info{flex:1}
+.svc-name{font-size:13px;font-weight:600;color:#0A1628}
+.svc-price{font-size:11px;color:#7ABCC9;margin-top:1px}
+.svc-check{width:21px;height:21px;border-radius:50%;border:2px solid #BAE6EF;flex-shrink:0;display:flex;align-items:center;justify-content:center;font-size:11px;transition:all .2s}
+.svc-card.active .svc-check{background:var(--sc);border-color:var(--sc);color:#fff}
+.svc-body{padding:10px 13px;background:#F0F9FB;border-top:1px solid #E0F2F7;display:none}
+.svc-card.active .svc-body{display:block}
+.svc-inputs{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.svc-line-total{font-size:12px;font-weight:700;color:var(--sc);margin-top:6px;text-align:right}
+.total-banner{background:linear-gradient(135deg,#0A1628,#1A3A6E);border-radius:11px;padding:13px 17px;display:flex;align-items:center;justify-content:space-between;margin-top:4px}
+.total-label{font-size:10px;font-weight:600;letter-spacing:1.5px;text-transform:uppercase;color:#33C9DF;opacity:.8}
+.total-amt{font-family:'Playfair Display',serif;font-size:28px;font-weight:800;color:#E8C76A}
+.btn{display:inline-flex;align-items:center;gap:6px;padding:9px 16px;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;border:none;transition:all .2s;font-family:'DM Sans',sans-serif}
+.btn-primary{background:linear-gradient(135deg,#00B4CC,#0099AF);color:#fff;box-shadow:0 2px 8px #00B4CC44}
+.btn-primary:active{transform:scale(.97)}
+.btn-gold{background:linear-gradient(135deg,#C9A84C,#E8C76A);color:#0A1628;font-weight:700}
+.btn-green{background:linear-gradient(135deg,#10B981,#059669);color:#fff}
+.btn-purple{background:linear-gradient(135deg,#8B5CF6,#7C3AED);color:#fff}
+.btn-ghost{background:#F0F9FB;color:#4A8FA0;border:1px solid #E0F2F7}
+.btn-danger{background:#EF444411;color:#EF4444;border:1px solid #EF444433}
+.btn-sm{padding:5px 10px;font-size:11px;border-radius:6px}
+.btn:disabled{opacity:.4;cursor:not-allowed}
+.order-row{display:grid;grid-template-columns:1fr auto auto auto;align-items:center;gap:9px;padding:11px 17px;border-bottom:1px solid #F0F9FB;cursor:pointer}
+.order-row:last-child{border-bottom:none}
+.order-row:active{background:#F0F9FB}
+.order-id{font-size:10px;font-weight:800;color:#00B4CC;letter-spacing:.5px}
+.order-name{font-size:13px;font-weight:600;color:#0A1628}
+.order-meta{font-size:11px;color:#7ABCC9;margin-top:2px}
+.stage-pill{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:20px;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;white-space:nowrap}
+.progress-wrap{padding:16px 0;overflow-x:auto}
+.progress-track{display:flex;align-items:flex-start;min-width:380px}
+.progress-step{display:flex;flex-direction:column;align-items:center;flex:1;position:relative}
+.progress-step::after{content:'';position:absolute;top:20px;left:55%;right:-55%;height:2px;background:#E0F2F7;z-index:0}
+.progress-step:last-child::after{display:none}
+.progress-step.done::after{background:#10B981}
+.step-circle{width:40px;height:40px;border-radius:50%;border:2px solid #E0F2F7;background:#fff;display:flex;align-items:center;justify-content:center;font-size:15px;position:relative;z-index:1;transition:all .3s}
+.progress-step.done .step-circle{border-color:#10B981;background:#10B98115}
+.progress-step.active .step-circle{border-color:#00B4CC;background:#00B4CC;box-shadow:0 0 0 5px #00B4CC22;animation:pulse 2s infinite}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 5px #00B4CC22}50%{box-shadow:0 0 0 10px #00B4CC0a}}
+.step-lbl{font-size:9px;font-weight:700;color:#7ABCC9;margin-top:5px;text-align:center;text-transform:uppercase;letter-spacing:.4px}
+.progress-step.done .step-lbl{color:#10B981}
+.progress-step.active .step-lbl{color:#00B4CC}
+.cv{min-height:100vh;background:linear-gradient(155deg,#0A1628 0%,#1A3A6E 60%,#0A1628 100%)}
+.cv-top{padding:28px 20px 0;text-align:center;color:#fff}
+.cv-brand{font-family:'Playfair Display',serif;font-size:22px;font-weight:800}
+.cv-brand span{color:#00B4CC}
+.cv-sub{font-size:10px;letter-spacing:2.5px;text-transform:uppercase;color:#C9A84C;margin-top:3px}
+.cv-card{margin:18px 14px 28px;border-radius:18px;background:#fff;box-shadow:0 24px 64px rgba(0,0,0,.4);overflow:hidden}
+.cv-card-top{background:linear-gradient(135deg,#0A1628,#1A3A6E);padding:18px 22px;color:#fff}
+.cv-status-lbl{font-size:9px;letter-spacing:2px;text-transform:uppercase;opacity:.55}
+.cv-status-val{font-family:'Playfair Display',serif;font-size:20px;font-weight:700;margin-top:4px}
+.cv-order-num{font-size:11px;color:#33C9DF;margin-top:3px}
+.cv-body{padding:16px 20px}
+.detail-row{display:flex;justify-content:space-between;align-items:flex-start;padding:8px 0;border-bottom:1px solid #F0F9FB}
+.detail-row:last-child{border-bottom:none}
+.dl{font-size:10px;font-weight:700;color:#7ABCC9;text-transform:uppercase;letter-spacing:.5px;flex-shrink:0;margin-right:10px;padding-top:2px}
+.dv{font-size:13px;font-weight:600;color:#0A1628;text-align:right}
+.svc-breakdown{background:#F0F9FB;border-radius:10px;padding:9px 12px;margin-top:9px}
+.svc-breakdown-row{display:flex;justify-content:space-between;font-size:12px;padding:3px 0;color:#4A8FA0}
+.svc-breakdown-row.total{font-weight:700;color:#0A1628;border-top:1px solid #BAE6EF;margin-top:4px;padding-top:7px}
+.ready-banner{background:#10B98115;border-bottom:1px solid #10B98130;padding:11px 20px;display:flex;align-items:center;gap:10px;color:#10B981;font-weight:700;font-size:14px}
+.login-wrap{min-height:100vh;background:linear-gradient(155deg,#0A1628,#1A3A6E);display:flex;align-items:center;justify-content:center;padding:20px}
+.login-box{background:#fff;border-radius:20px;padding:36px 30px;width:290px;text-align:center;box-shadow:0 24px 64px rgba(0,0,0,.5)}
+.login-mark{width:60px;height:60px;border-radius:15px;background:linear-gradient(135deg,#00B4CC,#33C9DF);display:flex;align-items:center;justify-content:center;font-size:28px;margin:0 auto 15px}
+.login-title{font-family:'Playfair Display',serif;font-size:19px;color:#0A1628;margin-bottom:4px}
+.login-sub{font-size:10px;color:#7ABCC9;margin-bottom:22px;letter-spacing:2px;text-transform:uppercase}
+.pin-dots{display:flex;justify-content:center;gap:14px;margin-bottom:18px}
+.pin-dot{width:12px;height:12px;border-radius:50%;border:2px solid #BAE6EF;transition:all .2s}
+.pin-dot.filled{background:#00B4CC;border-color:#00B4CC;box-shadow:0 0 8px #00B4CC55}
+.numpad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.num-btn{height:50px;border-radius:10px;border:1.5px solid #E0F2F7;background:#F0F9FB;font-size:20px;font-weight:600;color:#0A1628;cursor:pointer;transition:all .15s;font-family:'DM Sans',sans-serif}
+.num-btn:active{background:#00B4CC;color:#fff;border-color:#00B4CC}
+.num-btn.del{font-size:14px}
+.login-err{color:#EF4444;font-size:13px;margin-bottom:12px}
+.overlay{position:fixed;inset:0;background:rgba(0,0,0,.65);display:flex;align-items:center;justify-content:center;z-index:999;backdrop-filter:blur(5px)}
+.modal{background:#fff;border-radius:17px;padding:22px 20px;max-width:370px;width:calc(100% - 28px);text-align:center;box-shadow:0 24px 64px rgba(0,0,0,.5);animation:su .3s ease;max-height:92vh;overflow-y:auto}
+@keyframes su{from{transform:translateY(20px);opacity:0}to{transform:translateY(0);opacity:1}}
+.modal-title{font-family:'Playfair Display',serif;font-size:18px;color:#0A1628;margin-bottom:3px}
+.modal-sub{font-size:12px;color:#7ABCC9;margin-bottom:13px}
+.qr-frame{border:3px solid #0A1628;border-radius:13px;padding:7px;display:inline-block;margin-bottom:11px}
+.qr-frame img{display:block;border-radius:7px}
+.modal-id{font-size:19px;font-weight:800;color:#00B4CC;letter-spacing:2px;margin-bottom:3px}
+.modal-price{font-family:'Playfair Display',serif;font-size:26px;color:#C9A84C;font-weight:800;margin-bottom:3px}
+.modal-name{font-size:12px;color:#7ABCC9;margin-bottom:12px}
+.status-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:6px;margin:7px 0 11px}
+.status-opt{padding:8px 6px;border-radius:8px;border:2px solid #E0F2F7;cursor:pointer;text-align:center;transition:all .15s;font-size:10px;font-weight:700;color:#4A8FA0;text-transform:uppercase;letter-spacing:.3px}
+.status-opt.sel{border-color:#00B4CC;background:#00B4CC12;color:#00B4CC}
+.status-opt-icon{font-size:16px;display:block;margin-bottom:3px}
+.search-wrap{position:relative}
+.search-wrap input{padding-left:33px}
+.search-ico{position:absolute;left:11px;top:50%;transform:translateY(-50%);color:#7ABCC9;font-size:13px;pointer-events:none}
+.empty{text-align:center;padding:40px 24px;color:#7ABCC9}
+.price-table{display:flex;flex-direction:column;gap:3px}
+.price-row{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #F0F9FB;font-size:13px}
+.price-row:last-child{border-bottom:none}
+.price-row-lbl{color:#4A8FA0;display:flex;align-items:center;gap:7px}
+.price-row-amt{font-weight:700;color:#0A1628}
+.kpi-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-bottom:14px}
+.kpi-card{background:#fff;border-radius:11px;padding:13px 15px;box-shadow:0 1px 4px rgba(0,0,0,.06),0 4px 12px rgba(0,180,204,.06)}
+.kpi-icon{font-size:18px;margin-bottom:5px}
+.kpi-label{font-size:10px;font-weight:700;letter-spacing:.7px;text-transform:uppercase;color:#7ABCC9;margin-bottom:3px}
+.kpi-value{font-family:'Playfair Display',serif;font-size:20px;font-weight:800;color:#0A1628}
+.kpi-sub{font-size:11px;color:#7ABCC9;margin-top:2px}
+.period-btns{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:14px}
+.period-btn{padding:5px 11px;border-radius:20px;font-size:12px;font-weight:600;cursor:pointer;border:1.5px solid #E0F2F7;background:#F0F9FB;color:#4A8FA0;font-family:'DM Sans',sans-serif}
+.period-btn.active{background:#0A1628;color:#33C9DF;border-color:#0A1628}
+.chart-wrap{margin:14px 0}
+.chart-bars{display:flex;align-items:flex-end;gap:3px;height:90px;border-bottom:1px solid #E0F2F7;padding-bottom:2px}
+.chart-bar{flex:1;border-radius:4px 4px 0 0;background:linear-gradient(to top,#00B4CC,#33C9DF88);min-height:2px;transition:height .4s ease;position:relative}
+.chart-bar:hover{background:linear-gradient(to top,#C9A84C,#E8C76A88)}
+.chart-bar .bar-tip{position:absolute;top:-26px;left:50%;transform:translateX(-50%);background:#0A1628;color:#fff;font-size:9px;padding:2px 6px;border-radius:4px;white-space:nowrap;display:none;z-index:10}
+.chart-bar:hover .bar-tip{display:block}
+.chart-labels{display:flex;gap:3px;margin-top:4px}
+.chart-lbl{flex:1;font-size:8px;color:#7ABCC9;text-align:center;font-weight:600}
+.svc-break-row{display:flex;align-items:center;gap:9px;padding:7px 0;border-bottom:1px solid #F0F9FB}
+.svc-break-row:last-child{border-bottom:none}
+.svc-break-bar-wrap{flex:1;height:7px;background:#F0F9FB;border-radius:4px;overflow:hidden}
+.svc-break-bar{height:100%;border-radius:4px;background:linear-gradient(90deg,#00B4CC,#33C9DF);transition:width .4s ease}
+.svc-break-amt{font-size:12px;font-weight:700;color:#0A1628;min-width:52px;text-align:right}
+.tax-box{background:#8B5CF610;border:1px solid #8B5CF630;border-radius:11px;padding:14px;margin-top:4px}
+.tax-row{display:flex;justify-content:space-between;font-size:13px;padding:5px 0}
+.tax-row.total{font-weight:700;border-top:1px solid #8B5CF640;margin-top:5px;padding-top:9px;color:#0A1628}
+.info-box{background:#F0F9FB;border:1px solid #BAE6EF;border-radius:9px;padding:11px 13px;font-size:12px;color:#4A8FA0;margin-top:11px;line-height:1.6}
+.setup-wrap{min-height:100vh;background:linear-gradient(155deg,#0A1628,#1A3A6E);display:flex;align-items:flex-start;justify-content:center;padding:24px 16px;overflow-y:auto}
+.setup-box{background:#fff;border-radius:20px;padding:28px 24px;width:100%;max-width:480px;box-shadow:0 24px 64px rgba(0,0,0,.5)}
+.setup-logo{display:flex;align-items:center;gap:12px;margin-bottom:20px}
+.setup-logo-mark{width:44px;height:44px;border-radius:11px;background:linear-gradient(135deg,#00B4CC,#33C9DF);display:flex;align-items:center;justify-content:center;font-size:22px}
+.setup-logo-name{font-family:'Playfair Display',serif;font-size:18px;font-weight:700;color:#0A1628}
+.setup-title{font-family:'Playfair Display',serif;font-size:20px;color:#0A1628;margin-bottom:6px}
+.setup-desc{font-size:13px;color:#4A8FA0;margin-bottom:20px;line-height:1.6}
+.step-item{display:flex;gap:12px;padding:10px 0;border-bottom:1px solid #F0F9FB}
+.step-item:last-child{border-bottom:none}
+.step-num{width:24px;height:24px;border-radius:50%;background:#0A1628;color:#33C9DF;font-size:12px;font-weight:700;display:flex;align-items:center;justify-content:center;flex-shrink:0;margin-top:1px}
+.step-text{font-size:13px;color:#4A8FA0;line-height:1.5}
+.step-text strong{color:#0A1628}
+.step-text a{color:#00B4CC;text-decoration:none}
+.setup-divider{display:flex;align-items:center;gap:10px;margin:18px 0}
+.setup-divider-line{flex:1;height:1px;background:#E0F2F7}
+.setup-divider-txt{font-size:11px;color:#7ABCC9;font-weight:600;text-transform:uppercase;letter-spacing:1px}
+.setup-err{background:#EF444412;border:1px solid #EF444433;border-radius:8px;padding:10px 13px;font-size:13px;color:#EF4444;margin-bottom:14px}
+.backup-row{display:flex;align-items:center;gap:14px;padding:13px 17px;background:#fff;border-radius:12px;box-shadow:0 1px 4px rgba(0,0,0,.06);margin-bottom:10px}
+.backup-row:last-child{margin-bottom:0}
+.backup-row-info{flex:1}
+.backup-row-title{font-size:14px;font-weight:600;color:#0A1628}
+.backup-row-desc{font-size:12px;color:#7ABCC9;margin-top:2px}
+.sync-live-badge{display:inline-flex;align-items:center;gap:6px;background:#10B98115;border:1px solid #10B98133;border-radius:20px;padding:6px 12px;font-size:12px;font-weight:600;color:#10B981;margin-bottom:16px}
+@media(max-width:500px){
+  .order-row{grid-template-columns:1fr auto}
+  .order-row .hide-mob{display:none}
+  .content{padding:11px}
+  .kpi-grid{grid-template-columns:repeat(2,1fr)}
+}
+`;
+
+// ── SETUP SCREEN ──
+function SetupScreen({onConnected}){
+  const[apiKey,setApiKey]=useState("");
+  const[projectId,setProjectId]=useState("");
+  const[appId,setAppId]=useState("");
+  const[loading,setLoading]=useState(false);
+  const[err,setErr]=useState("");
+
+  const connect=async()=>{
+    if(!apiKey.trim()||!projectId.trim()||!appId.trim()){setErr("Please fill in all three fields.");return;}
+    setLoading(true);setErr("");
+    const cfg={apiKey:apiKey.trim(),authDomain:projectId.trim()+".firebaseapp.com",projectId:projectId.trim(),storageBucket:projectId.trim()+".firebasestorage.app",messagingSenderId:"",appId:appId.trim()};
+    const ok=initFirebase(cfg);
+    if(!ok){setErr("Could not connect. Double-check your API Key, Project ID, and App ID.");setLoading(false);return;}
+    // Test connection
+    try{
+      await db.collection("cql_orders").limit(1).get();
+      saveFbConfig(cfg);onConnected();
+    }catch(e){setErr("Connected but Firestore access was denied. Make sure your Firestore rules allow read/write.\n\nError: "+e.message);setLoading(false);}
+  };
+
+  return(
+    <div className="setup-wrap">
+      <div className="setup-box">
+        <div className="setup-logo">
+          <div className="setup-logo-mark">👔</div>
+          <div className="setup-logo-name">Cameron's Quality Laundry</div>
+        </div>
+        <div className="setup-title">Set Up Live Sync</div>
+        <div className="setup-desc">Connect to Firebase so all your workers see the same orders in real-time — any phone, any device, always in sync.</div>
+
+        <div className="card" style={{background:"#F0F9FB",boxShadow:"none",border:"1px solid #BAE6EF",marginBottom:18}}>
+          <div className="card-body" style={{padding:"14px 16px"}}>
+            <div style={{fontWeight:700,fontSize:13,color:"#0A1628",marginBottom:10}}>📋 How to set up (one time, ~5 minutes)</div>
+            {[
+              ["Go to","https://console.firebase.google.com","and sign in with a Google account"],
+              ["Click","Add project",", name it CQL Laundry, skip Google Analytics, hit Create"],
+              ["In the left menu click","Firestore Database","then Create database → Start in test mode → Next → Enable"],
+              ["In the left menu click","Project Overview",", then the web icon ( </> ) to add a web app. Name it anything, click Register."],
+              ["Copy the values shown for","apiKey, projectId, and appId","and paste them in the fields below"],
+            ].map(([a,b,c],i)=>(
+              <div key={i} className="step-item">
+                <div className="step-num">{i+1}</div>
+                <div className="step-text">{a} <a href={i===0?"https://console.firebase.google.com":i===2?"https://console.firebase.google.com":"#"} target="_blank" rel="noreferrer"><strong>{b}</strong></a> {c}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="setup-divider"><div className="setup-divider-line"/><div className="setup-divider-txt">Enter your Firebase info</div><div className="setup-divider-line"/></div>
+
+        {err&&<div className="setup-err">{err}</div>}
+        <div className="fg"><label>API Key</label><input placeholder="AIzaSy..." value={apiKey} onChange={e=>setApiKey(e.target.value)}/></div>
+        <div className="fg"><label>Project ID</label><input placeholder="cql-laundry-12345" value={projectId} onChange={e=>setProjectId(e.target.value)}/></div>
+        <div className="fg"><label>App ID</label><input placeholder="1:123456789:web:abc..." value={appId} onChange={e=>setAppId(e.target.value)}/></div>
+        <button className="btn btn-primary" style={{width:"100%",justifyContent:"center",marginTop:6}} onClick={connect} disabled={loading}>{loading?"Connecting…":"🔌 Connect & Go Live"}</button>
+        <div style={{fontSize:11,color:"#7ABCC9",marginTop:12,textAlign:"center"}}>Your data stays in your own Firebase account. Anthropic and Claude have no access to it.</div>
+      </div>
+    </div>
+  );
+}
+
+// ── SHARED COMPONENTS ──
+function StagePill({stageId}){const s=STAGES.find(x=>x.id===stageId)||STAGES[0];return<span className="stage-pill" style={{background:s.color+"18",color:s.color,border:"1px solid "+s.color+"44"}}>{s.icon} {s.label}</span>}
+
+function ProgressTracker({currentStage}){
+  const idx=STAGES.findIndex(s=>s.id===currentStage);
+  return<div className="progress-wrap"><div className="progress-track">{STAGES.map((s,i)=><div key={s.id} className={"progress-step"+(i<idx?" done":"")+(i===idx?" active":"")}><div className="step-circle">{i<idx?"✓":s.icon}</div><div className="step-lbl">{s.label}</div></div>)}</div></div>;
+}
+
+function LoginScreen({onLogin}){
+  const[pin,setPin]=useState("");const[err,setErr]=useState("");
+  const press=d=>{if(pin.length>=4)return;const n=pin+d;setPin(n);setErr("");if(n.length===4){if(n===STAFF_PIN)onLogin();else setTimeout(()=>{setPin("");setErr("Incorrect PIN — try again.");},300);}};
+  return<div className="login-wrap"><div className="login-box"><div className="login-mark">👔</div><div className="login-title">Staff Access</div><div className="login-sub">Cameron's Quality Laundry</div><div className="pin-dots">{[0,1,2,3].map(i=><div key={i} className={"pin-dot"+(i<pin.length?" filled":"")}/>)}</div>{err&&<div className="login-err">{err}</div>}<div className="numpad">{[1,2,3,4,5,6,7,8,9].map(n=><button key={n} className="num-btn" onClick={()=>press(String(n))}>{n}</button>)}<button className="num-btn" disabled style={{opacity:.1}}>·</button><button className="num-btn" onClick={()=>press("0")}>0</button><button className="num-btn del" onClick={()=>{setPin(p=>p.slice(0,-1));setErr("");}}>⌫</button></div></div></div>;
+}
+
+function ServiceRow({def,svc,onChange}){
+  const total=calcSvcTotal(svc);const set=(k,v)=>onChange({...svc,[k]:v});
+  return<div className={"svc-card"+(svc.enabled?" active":"")} style={{"--sc":def.color}}>
+    <div className="svc-toggle" onClick={()=>set("enabled",!svc.enabled)}>
+      <span className="svc-icon">{def.icon}</span>
+      <div className="svc-info"><div className="svc-name">{def.label}</div><div className="svc-price">{def.type==="custom"?"Quoted on-site":"$"+def.price.toFixed(2)+" "+def.unit}</div></div>
+      <div className="svc-check">{svc.enabled?"✓":""}</div>
+    </div>
+    {svc.enabled&&<div className="svc-body">
+      {def.type==="weight"&&<div className="svc-inputs"><div className="fg" style={{marginBottom:0}}><label>Weight (lbs)</label><input type="number" min="0" step="0.1" placeholder="0.0" value={svc.weight||""} onChange={e=>set("weight",e.target.value)}/></div><div/></div>}
+      {def.type==="count"&&<div className="svc-inputs"><div className="fg" style={{marginBottom:0}}><label>Qty</label><input type="number" min="0" step="1" placeholder="0" value={svc.qty||""} onChange={e=>set("qty",e.target.value)}/></div><div/></div>}
+      {def.type==="custom"&&<div className="svc-inputs"><div className="fg" style={{marginBottom:0}}><label>Description</label><input placeholder="Describe…" value={svc.desc||""} onChange={e=>set("desc",e.target.value)}/></div><div className="fg" style={{marginBottom:0}}><label>Price ($)</label><input type="number" min="0" step="0.01" placeholder="TBD" value={svc.customPrice||""} onChange={e=>set("customPrice",e.target.value)}/></div></div>}
+      {total>0&&<div className="svc-line-total">{fmtMoney(total)}</div>}
+    </div>}
+  </div>;
+}
+
+function NewOrderForm({onCreated}){
+  const[name,setName]=useState("");const[phone,setPhone]=useState("");const[notes,setNotes]=useState("");const[saving,setSaving]=useState(false);
+  const init=()=>SERVICES.map(d=>({id:d.id,type:d.type,enabled:false,weight:"",qty:"",desc:"",customPrice:""}));
+  const[svcs,setSvcs]=useState(init);
+  const update=(idx,val)=>setSvcs(s=>s.map((x,i)=>i===idx?val:x));
+  const total=svcs.reduce((sum,s)=>sum+calcSvcTotal(s),0);
+  const hasService=svcs.some(s=>s.enabled);const valid=name.trim()&&hasService;
+  const submit=async()=>{
+    if(!valid)return;setSaving(true);
+    const id=genId();
+    const summary=buildSummary(svcs.map((s,i)=>({...s,...SERVICES[i]})));
+    const order={id,name:name.trim(),phone:phone.trim(),notes:notes.trim(),services:summary,total:parseFloat(total.toFixed(2)),stage:"received",createdAt:Date.now(),updatedAt:Date.now()};
+    await fbCreateOrder(order);
+    setSaving(false);onCreated(order);
+    setName("");setPhone("");setNotes("");setSvcs(init());
+  };
+  return<div className="card"><div className="card-header"><span className="card-title">New Drop-Off Order</span></div><div className="card-body">
+    <div className="row2"><div className="fg"><label>Customer Name *</label><input placeholder="Full name" value={name} onChange={e=>setName(e.target.value)}/></div><div className="fg"><label>Phone</label><input placeholder="(337) 000-0000" value={phone} onChange={e=>setPhone(e.target.value)}/></div></div>
+    <div style={{marginBottom:11}}><label style={{display:"block",marginBottom:7}}>Services *</label><div className="svc-grid">{SERVICES.map((def,idx)=><ServiceRow key={def.id} def={def} svc={svcs[idx]} onChange={v=>update(idx,v)}/>)}</div></div>
+    <div className="fg"><label>Special Instructions</label><textarea placeholder="e.g. Hang dry delicates…" value={notes} onChange={e=>setNotes(e.target.value)}/></div>
+    <div className="total-banner"><div><div className="total-label">Order Total</div><div style={{fontSize:10,color:"#ffffff44",marginTop:2}}>{hasService?"All selected services":"Select at least one service"}</div></div><div className="total-amt">{total>0?fmtMoney(total):"—"}</div></div>
+    <div style={{marginTop:11,display:"flex",justifyContent:"flex-end"}}><button className="btn btn-primary" onClick={submit} disabled={!valid||saving}>{saving?"Saving…":"✓ Create Order & QR Code"}</button></div>
+  </div></div>;
+}
+
+function QrModal({order,onClose}){
+  const[stage,setStage]=useState(order.stage);const[saving,setSaving]=useState(false);
+  const save=async()=>{setSaving(true);await fbUpdateOrder(order.id,{stage});setSaving(false);onClose();};
+  return<div className="overlay" onClick={onClose}><div className="modal" onClick={e=>e.stopPropagation()}>
+    <div className="modal-title">Order Created! 🎉</div>
+    <div className="modal-sub">Customer scans to track — all workers see this live</div>
+    <div className="qr-frame"><img src={qrUrl(order.id)} width={190} height={190} alt="QR"/></div>
+    <div className="modal-id">{order.id}</div>
+    <div className="modal-price">{fmtMoney(order.total)}</div>
+    <div className="modal-name">{order.name}{order.phone?" · "+order.phone:""}</div>
+    {order.services&&order.services.length>0&&<div className="svc-breakdown" style={{textAlign:"left",marginBottom:12}}>{order.services.map((s,i)=><div key={i} className="svc-breakdown-row"><span>{s.icon} {s.label}</span><span>{s.amt>0?fmtMoney(s.amt):"TBD"}</span></div>)}<div className="svc-breakdown-row total"><span>Total</span><span>{fmtMoney(order.total)}</span></div></div>}
+    <div style={{textAlign:"left",borderTop:"1px solid #E0F2F7",paddingTop:11}}>
+      <label style={{display:"block",marginBottom:7}}>Update Status</label>
+      <div className="status-grid">{STAGES.map(s=><div key={s.id} className={"status-opt"+(stage===s.id?" sel":"")} onClick={()=>setStage(s.id)}><span className="status-opt-icon">{s.icon}</span>{s.label}</div>)}</div>
+      <div style={{display:"flex",gap:8}}><button className="btn btn-gold" style={{flex:1}} onClick={save} disabled={saving}>{saving?"Saving…":"Save Status"}</button><button className="btn btn-ghost" onClick={onClose}>Close</button></div>
+    </div>
+  </div></div>;
+}
+
+function ManageModal({order,onClose}){
+  const[stage,setStage]=useState(order.stage);const[saving,setSaving]=useState(false);
+  const save=async()=>{setSaving(true);await fbUpdateOrder(order.id,{stage});setSaving(false);onClose();};
+  const del=async()=>{if(!confirm("Delete order "+order.id+"?"))return;await fbDeleteOrder(order.id);onClose();};
+  return<div className="overlay" onClick={onClose}><div className="modal" onClick={e=>e.stopPropagation()}>
+    <div className="modal-title">Manage Order</div>
+    <div className="modal-id" style={{marginBottom:3}}>{order.id}</div>
+    <div className="modal-price" style={{fontSize:20}}>{fmtMoney(order.total)}</div>
+    <div className="modal-name">{order.name}{order.phone?" · "+order.phone:""}</div>
+    {order.services&&order.services.length>0&&<div className="svc-breakdown" style={{textAlign:"left",marginBottom:12}}>{order.services.map((s,i)=><div key={i} className="svc-breakdown-row"><span>{s.icon} {s.label}{s.detail?" ("+s.detail+")":""}</span><span>{s.amt>0?fmtMoney(s.amt):"TBD"}</span></div>)}<div className="svc-breakdown-row total"><span>Total</span><span>{fmtMoney(order.total)}</span></div></div>}
+    {order.notes&&<div style={{background:"#F0F9FB",borderRadius:8,padding:"8px 12px",fontSize:12,color:"#4A8FA0",marginBottom:12,textAlign:"left"}}>📝 {order.notes}</div>}
+    <div style={{textAlign:"left",borderTop:"1px solid #E0F2F7",paddingTop:11}}>
+      <label style={{display:"block",marginBottom:7}}>Update Status</label>
+      <div className="status-grid">{STAGES.map(s=><div key={s.id} className={"status-opt"+(stage===s.id?" sel":"")} onClick={()=>setStage(s.id)}><span className="status-opt-icon">{s.icon}</span>{s.label}</div>)}</div>
+      <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+        <button className="btn btn-gold" style={{flex:1}} onClick={save} disabled={saving}>{saving?"Saving…":"Save Status"}</button>
+        <button className="btn btn-ghost" onClick={onClose}>Close</button>
+        <button className="btn btn-danger btn-sm" onClick={del}>Delete</button>
+      </div>
+    </div>
+  </div></div>;
+}
+
+function OrdersList({orders,onSelect}){
+  const[q,setQ]=useState("");const[filter,setFilter]=useState("all");
+  const list=useMemo(()=>Object.values(orders).filter(o=>{
+    const matchQ=!q||o.name.toLowerCase().includes(q.toLowerCase())||o.id.includes(q.toUpperCase());
+    const matchF=filter==="all"||(filter==="active"&&o.stage!=="ready")||(filter==="ready"&&o.stage==="ready");
+    return matchQ&&matchF;
+  }).sort((a,b)=>b.createdAt-a.createdAt),[orders,q,filter]);
+  return<div className="card">
+    <div className="card-header"><span className="card-title">All Orders</span><span style={{fontSize:11,color:"#7ABCC9"}}>{list.length} showing</span></div>
+    <div style={{padding:"10px 17px",borderBottom:"1px solid #E0F2F7",display:"flex",gap:8,flexWrap:"wrap"}}>
+      <div className="search-wrap" style={{flex:1,minWidth:150}}><span className="search-ico">🔍</span><input placeholder="Search name or ID…" value={q} onChange={e=>setQ(e.target.value)}/></div>
+      {["all","active","ready"].map(f=><button key={f} className={"btn btn-sm"+(filter===f?" btn-primary":" btn-ghost")} onClick={()=>setFilter(f)}>{f==="all"?"All":f==="active"?"In Progress":"Ready"}</button>)}
+    </div>
+    {list.length===0?<div className="empty"><div style={{fontSize:36,marginBottom:9}}>📋</div><div>No orders found</div></div>
+    :list.map(o=><div key={o.id} className="order-row" onClick={()=>onSelect(o)}>
+      <div>
+        <div style={{display:"flex",alignItems:"center",gap:7,flexWrap:"wrap"}}><span className="order-id">{o.id}</span><span className="order-name">{o.name}</span></div>
+        <div className="order-meta">{fmtMoney(o.total)} · {fmtDate(o.createdAt)}{o.notes?" · 📝":""}</div>
+      </div>
+      <StagePill stageId={o.stage}/>
+      <button className="btn btn-primary btn-sm hide-mob" onClick={e=>{e.stopPropagation();onSelect(o);}}>Manage</button>
+    </div>)}
+  </div>;
+}
+
+function CustomerView({orderId,orders,onBack}){
+  const order=orders[orderId];
+  if(!order)return<div className="cv"><div style={{textAlign:"center",padding:"80px 20px",color:"#fff"}}><div style={{fontSize:48,marginBottom:14}}>🔍</div><div style={{fontFamily:"'Playfair Display',serif",fontSize:22,marginBottom:8}}>Order Not Found</div><div style={{fontSize:14,opacity:.5}}>#{orderId} not found</div>{onBack&&<button className="btn btn-ghost" style={{marginTop:18,background:"#fff2",color:"#fff",border:"1px solid #fff3"}} onClick={onBack}>← Back</button>}</div></div>;
+  const stage=STAGES.find(s=>s.id===order.stage)||STAGES[0];
+  return<div className="cv"><div className="cv-top"><div className="cv-brand">Cameron's <span>Quality</span> Laundry</div><div className="cv-sub">Cameron, Louisiana · (337) 202-5805</div>{onBack&&<button className="btn btn-ghost btn-sm" style={{marginTop:10,background:"#fff2",color:"#fff",border:"1px solid #fff3"}} onClick={onBack}>← Staff</button>}</div>
+    <div className="cv-card"><div className="cv-card-top"><div className="cv-status-lbl">Current Status</div><div className="cv-status-val">{stage.icon} {stage.label}</div><div className="cv-order-num">Order #{orderId}</div></div>
+      {order.stage==="ready"&&<div className="ready-banner"><span style={{fontSize:22}}>🎉</span>Your laundry is ready for pickup!</div>}
+      <div className="cv-body"><ProgressTracker currentStage={order.stage}/>
+        <div style={{background:"#F0F9FB",borderRadius:10,padding:"2px 12px",marginTop:4}}>
+          <div className="detail-row"><span className="dl">Customer</span><span className="dv">{order.name}</span></div>
+          {order.phone&&<div className="detail-row"><span className="dl">Phone</span><span className="dv">{order.phone}</span></div>}
+          {order.notes&&<div className="detail-row"><span className="dl">Notes</span><span className="dv" style={{maxWidth:"58%"}}>{order.notes}</span></div>}
+          <div className="detail-row"><span className="dl">Drop-off</span><span className="dv">{fmtDate(order.createdAt)}</span></div>
+        </div>
+        {order.services&&order.services.length>0&&<div className="svc-breakdown">{order.services.map((s,i)=><div key={i} className="svc-breakdown-row"><span>{s.icon} {s.label}{s.detail?" ("+s.detail+")":""}</span><span>{s.amt>0?fmtMoney(s.amt):"TBD"}</span></div>)}<div className="svc-breakdown-row total"><span>Total Due</span><span>{fmtMoney(order.total)}</span></div></div>}
+        <div style={{textAlign:"center",marginTop:14,padding:"11px",background:"#0A162808",borderRadius:9}}><div style={{fontSize:15,marginBottom:3}}>📞 (337) 202-5805</div><div style={{fontSize:11,color:"#4A8FA0"}}>Questions? Give us a call!<br/>Ashley Hein, Owner · Est. August 2021</div></div>
+      </div>
+    </div>
+  </div>;
+}
+
+// ── ACCOUNTING ──
+function AccountingTab({orders}){
+  const[period,setPeriod]=useState("month");
+  const[settings,setSettings]=useState(loadSettings);
+  const saveTax=v=>{const s={...settings,taxRate:v};setSettings(s);saveSettings(s)};
+  const orderList=useMemo(()=>Object.values(orders),[orders]);
+  const filtered=useMemo(()=>{if(period==="all")return orderList;const from=startOf(period);return orderList.filter(o=>o.createdAt>=from);},[orderList,period]);
+  const revenue=filtered.reduce((s,o)=>s+o.total,0);
+  const count=filtered.length;
+  const avg=count>0?revenue/count:0;
+  const completed=filtered.filter(o=>o.stage==="ready").reduce((s,o)=>s+o.total,0);
+  const taxRate=parseFloat(settings.taxRate)||0;
+  const taxAmt=revenue*(taxRate/100);
+  const yr=new Date().getFullYear();
+  const monthly=MONTHS.map((_,i)=>{const from=new Date(yr,i,1).getTime();const to=new Date(yr,i+1,1).getTime();return orderList.filter(o=>o.createdAt>=from&&o.createdAt<to).reduce((s,o)=>s+o.total,0);});
+  const maxM=Math.max(...monthly,1);
+  const svcMap={};filtered.forEach(o=>(o.services||[]).forEach(s=>{if(!svcMap[s.label])svcMap[s.label]={label:s.label,icon:s.icon,amt:0};svcMap[s.label].amt+=s.amt;}));
+  const svcBreak=Object.values(svcMap).sort((a,b)=>b.amt-a.amt);
+  const maxSvc=Math.max(...svcBreak.map(s=>s.amt),1);
+  const exportCsv=()=>{
+    const rows=[["Order ID","Date","Customer","Phone","Services","Total","Status"]];
+    orderList.sort((a,b)=>a.createdAt-b.createdAt).forEach(o=>{rows.push([o.id,new Date(o.createdAt).toLocaleDateString("en-US"),o.name,o.phone||"",(o.services||[]).map(s=>s.label+(s.detail?" ("+s.detail+")":"")).join("; "),"$"+o.total.toFixed(2),STAGES.find(s=>s.id===o.stage)?.label||o.stage]);});
+    rows.push([]);rows.push(["SUMMARY"]);rows.push(["Total Revenue","$"+orderList.reduce((s,o)=>s+o.total,0).toFixed(2)]);rows.push(["Total Orders",orderList.length]);rows.push(["Tax Rate",taxRate+"%"]);rows.push(["Est. Tax Owed","$"+(orderList.reduce((s,o)=>s+o.total,0)*(taxRate/100)).toFixed(2)]);
+    const csv=rows.map(r=>r.map(c=>"\""+String(c||"").replace(/"/g,"'")+"\"").join(",")).join("\n");
+    const a=document.createElement("a");a.href="data:text/csv;charset=utf-8,"+encodeURIComponent(csv);a.download="CQL_Revenue_"+new Date().toISOString().slice(0,10)+".csv";a.click();
+  };
+  const PERIODS=[["today","Today"],["week","Week"],["month","Month"],["quarter","Quarter"],["year","Year"],["all","All Time"]];
+  return<div>
+    <div className="period-btns">{PERIODS.map(([id,lbl])=><button key={id} className={"period-btn"+(period===id?" active":"")} onClick={()=>setPeriod(id)}>{lbl}</button>)}</div>
+    <div className="kpi-grid">
+      <div className="kpi-card"><div className="kpi-icon">💰</div><div className="kpi-label">Revenue</div><div className="kpi-value">{fmtMoney(revenue)}</div><div className="kpi-sub">{count} order{count!==1?"s":""}</div></div>
+      <div className="kpi-card"><div className="kpi-icon">✅</div><div className="kpi-label">Collected</div><div className="kpi-value">{fmtMoney(completed)}</div><div className="kpi-sub">Ready / picked up</div></div>
+      <div className="kpi-card"><div className="kpi-icon">⏳</div><div className="kpi-label">Pending</div><div className="kpi-value">{fmtMoney(revenue-completed)}</div><div className="kpi-sub">In progress</div></div>
+      <div className="kpi-card"><div className="kpi-icon">📊</div><div className="kpi-label">Avg Order</div><div className="kpi-value">{fmtMoney(avg)}</div><div className="kpi-sub">Per customer</div></div>
+    </div>
+    <div className="card"><div className="card-header"><span className="card-title">Monthly Revenue — {yr}</span></div><div className="card-body"><div className="chart-wrap"><div className="chart-bars">{monthly.map((v,i)=><div key={i} className="chart-bar" style={{height:Math.max((v/maxM)*86,v>0?4:0)+"px"}}><div className="bar-tip">{MONTHS[i]}: {fmtMoney(v)}</div></div>)}</div><div className="chart-labels">{MONTHS.map(m=><div key={m} className="chart-lbl">{m}</div>)}</div></div></div></div>
+    {svcBreak.length>0&&<div className="card"><div className="card-header"><span className="card-title">Revenue by Service</span></div><div className="card-body">{svcBreak.map(s=><div key={s.label} className="svc-break-row"><span style={{fontSize:15,width:20,flexShrink:0}}>{s.icon}</span><span style={{fontSize:12,color:"#4A8FA0",flex:"0 0 120px",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{s.label}</span><div className="svc-break-bar-wrap"><div className="svc-break-bar" style={{width:Math.round((s.amt/maxSvc)*100)+"%"}}/></div><span className="svc-break-amt">{fmtMoney(s.amt)}</span></div>)}</div></div>}
+    <div className="card"><div className="card-header"><span className="card-title">Tax Estimate</span><span style={{fontSize:11,color:"#7ABCC9"}}>Consult your accountant</span></div><div className="card-body">
+      <div className="fg" style={{marginBottom:11}}><label>Sales Tax Rate (%)</label><input type="number" min="0" max="30" step="0.01" value={settings.taxRate} onChange={e=>saveTax(e.target.value)} style={{maxWidth:130}}/></div>
+      <div className="tax-box"><div className="tax-row"><span style={{color:"#4A8FA0"}}>Gross Revenue</span><span style={{fontWeight:700}}>{fmtMoney(revenue)}</span></div><div className="tax-row"><span style={{color:"#4A8FA0"}}>Tax Rate</span><span style={{fontWeight:700}}>{taxRate}%</span></div><div className="tax-row total"><span>Estimated Tax Owed</span><span style={{color:"#8B5CF6"}}>{fmtMoney(taxAmt)}</span></div></div>
+      <div className="info-box">⚠️ Louisiana charges sales tax on laundry services. State rate is 4.45% + Cameron Parish local rates. Check with your accountant for the exact combined rate.</div>
+    </div></div>
+    <div className="card"><div className="card-header"><span className="card-title">Export for Accountant</span></div><div className="card-body"><p style={{fontSize:13,color:"#4A8FA0",marginBottom:13}}>All orders with service details, totals, and a revenue summary — ready to give to your accountant or bookkeeper.</p><button className="btn btn-green" onClick={exportCsv}>⬇ Download Spreadsheet (CSV)</button></div></div>
+  </div>;
+}
+
+// ── BACKUP TAB ──
+function BackupTab({orders,onDisconnect}){
+  const orderList=Object.values(orders);
+  const exportJson=()=>{
+    const data={orders,exportedAt:new Date().toISOString()};
+    const a=document.createElement("a");a.href="data:application/json;charset=utf-8,"+encodeURIComponent(JSON.stringify(data,null,2));
+    a.download="CQL_Backup_"+new Date().toISOString().slice(0,10)+".json";a.click();
+  };
+  return<div>
+    <div className="sync-live-badge"><div className="dot live"/><span>Orders are syncing live via Firebase</span></div>
+    <div className="card"><div className="card-header"><span className="card-title">☁ Cloud Sync Status</span></div><div className="card-body">
+      <p style={{fontSize:13,color:"#4A8FA0",marginBottom:12}}>All orders are automatically saved to Firebase in real-time. Every worker's phone stays in sync. You don't need to do anything — it's always backed up.</p>
+      <div style={{display:"flex",alignItems:"center",gap:10,background:"#10B98110",borderRadius:10,padding:"12px 14px",marginBottom:12}}>
+        <div className="dot live"/>
+        <div><div style={{fontWeight:600,fontSize:13,color:"#0A1628"}}>{orderList.length} order{orderList.length!==1?"s":""} in cloud</div><div style={{fontSize:12,color:"#4A8FA0",marginTop:2}}>All devices see the same data instantly</div></div>
+      </div>
+      <button className="btn btn-danger btn-sm" onClick={()=>{if(confirm("Disconnect from Firebase? You'll need to re-enter your config.")){clearFbConfig();onDisconnect();}}}>Disconnect Firebase</button>
+    </div></div>
+    <div className="card"><div className="card-header"><span className="card-title">Download Backup</span></div><div className="card-body">
+      <p style={{fontSize:13,color:"#4A8FA0",marginBottom:12}}>Firebase keeps everything safe automatically, but you can also download a backup file any time for extra peace of mind.</p>
+      <div className="backup-row"><div className="backup-row-info"><div className="backup-row-title">⬇ Export Backup File</div><div className="backup-row-desc">All orders as a JSON file — email it to yourself or save to Google Drive</div></div><button className="btn btn-primary btn-sm" onClick={exportJson} style={{flexShrink:0}}>Export</button></div>
+      <div className="info-box" style={{marginTop:11}}>💡 <strong>Tip:</strong> Your data lives in YOUR Firebase account. Even if you stop using this app, your data is still there. Go to console.firebase.google.com to access it anytime.</div>
+    </div></div>
+  </div>;
+}
+
+// ── MAIN APP ──
+function App(){
+  const[phase,setPhase]=useState("checking"); // checking | setup | login | app
+  const[orders,setOrders]=useState({});
+  const[connected,setConnected]=useState("connecting");
+  const[tab,setTab]=useState("new");
+  const[modal,setModal]=useState(null);
+  const[trackId,setTrackId]=useState(null);
+  const[loggedIn,setLoggedIn]=useState(false);
+
+  // Hash routing for customer view
+  useEffect(()=>{
+    const check=()=>{const h=window.location.hash;setTrackId(h.startsWith("#track/")?h.replace("#track/",""):null);};
+    check();window.addEventListener("hashchange",check);return()=>window.removeEventListener("hashchange",check);
+  },[]);
+
+  // Init Firebase
+  useEffect(()=>{
+    const cfg=loadFbConfig();
+    if(!cfg){setPhase("setup");return;}
+    const ok=initFirebase(cfg);
+    if(!ok){setPhase("setup");return;}
+    setPhase("login");
+    const unsub=fbSubscribe(setOrders,setConnected);
+    return unsub;
+  },[]);
+
+  const handleConnected=()=>{
+    setPhase("login");
+    fbSubscribe(setOrders,setConnected);
+  };
+
+  const handleDisconnect=()=>{
+    if(fbUnsub){fbUnsub();fbUnsub=null;}
+    setOrders({});setPhase("setup");setLoggedIn(false);
+  };
+
+  // Customer view (no login needed)
+  if(trackId) return<><style>{css}</style><CustomerView orderId={trackId} orders={orders} onBack={loggedIn?()=>{window.location.hash="";setTrackId(null);}:null}/></>;
+  if(phase==="checking") return<><style>{css}</style><div className="login-wrap"><div style={{color:"#fff",textAlign:"center",fontSize:16}}>Loading…</div></div></>;
+  if(phase==="setup") return<><style>{css}</style><SetupScreen onConnected={handleConnected}/></>;
+  if(!loggedIn) return<><style>{css}</style><LoginScreen onLogin={()=>setLoggedIn(true)}/></>;
+
+  const TABS=[["new","➕ New Order"],["orders","📋 Orders"],["accounting","📊 Accounting"],["backup","☁ Backup"]];
+  return<><style>{css}</style><div className="app">
+    <header className="header">
+      <div className="logo"><div className="logo-mark">👔</div><div><div className="logo-name">Cameron's Quality Laundry</div><div className="logo-tag">Ashley Hein, Owner · Est. August 2021</div></div></div>
+      <div className="hdr-right">
+        <div className="conn-dot"><div className={"dot "+connected}/><span className="conn-lbl">{connected==="live"?"Live":connected==="offline"?"Cached":"…"}</span></div>
+        <button className="btn-logout" onClick={()=>setLoggedIn(false)}>Lock</button>
+      </div>
+    </header>
+    <div className="tabs">{TABS.map(([id,lbl])=><div key={id} className={"tab"+(tab===id?" active":"")} onClick={()=>setTab(id)}>{lbl}</div>)}</div>
+    <div className="content">
+      {tab==="new"&&<div className="two-col"><NewOrderForm onCreated={order=>{setModal({type:"qr",order});setTab("orders");}}/><div style={{display:"flex",flexDirection:"column",gap:14}}>
+        <div className="card"><div className="card-header"><span className="card-title">Service Pricing</span></div><div className="card-body"><div className="price-table">{[["🫧","Basic Wash","$2.00 / lb"],["✨","Premium Wash","$3.00 / lb"],["♨️","Liquid Starch / Ironing","$2.00 / article"],["🛏️","Blanket — King / Queen","$30.00 each"],["🛌","Blanket — Twin / Full","$20.00 each"],["🔬","Stain Fighting","Quoted"],["🪡","Sewing / Alterations","Quoted"]].map(([i,l,p])=><div key={l} className="price-row"><span className="price-row-lbl"><span>{i}</span>{l}</span><span className="price-row-amt">{p}</span></div>)}</div></div></div>
+        <div className="card"><div className="card-header"><span className="card-title">Live Sync</span></div><div className="card-body" style={{display:"flex",flexDirection:"column",gap:11}}>
+          {[["📥","New order → all phones instantly"],["🔄","Update status → customers see it live"],["✅","Mark ready → everyone is notified"],["☁️","Firebase keeps everything backed up"]].map(([ico,t])=><div key={t} style={{display:"flex",gap:10,alignItems:"flex-start"}}><div style={{fontSize:17,flexShrink:0}}>{ico}</div><div style={{fontSize:13,color:"#4A8FA0",lineHeight:1.4}}>{t}</div></div>)}
+        </div></div>
+      </div></div>}
+      {tab==="orders"&&<OrdersList orders={orders} onSelect={o=>setModal({type:"manage",order:o})}/>}
+      {tab==="accounting"&&<AccountingTab orders={orders}/>}
+      {tab==="backup"&&<BackupTab orders={orders} onDisconnect={handleDisconnect}/>}
+    </div>
+  </div>
+  {modal?.type==="qr"&&<QrModal order={modal.order} onClose={()=>setModal(null)}/>}
+  {modal?.type==="manage"&&<ManageModal order={modal.order} onClose={()=>setModal(null)}/>}
+  </>;
+}
+
+const root=ReactDOM.createRoot(document.getElementById("root"));
+root.render(<App/>);
+</script>
+</body>
+</html>
